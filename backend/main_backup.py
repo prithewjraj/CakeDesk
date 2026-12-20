@@ -1,0 +1,390 @@
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from pathlib import Path
+from datetime import datetime, timezone
+import sqlite3
+import json
+import re
+import uuid
+
+app = FastAPI(title="CakeDesk API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+DB_PATH = Path(__file__).with_name("cakedesk.db")
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def get_db():
+    connection = sqlite3.connect(DB_PATH)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def init_db():
+    with get_db() as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS orders (
+                id TEXT PRIMARY KEY,
+                customer_name TEXT NOT NULL,
+                conversation TEXT NOT NULL,
+                order_data TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(orders)").fetchall()
+        }
+        if "order_number" not in columns:
+            db.execute("ALTER TABLE orders ADD COLUMN order_number TEXT")
+
+        # Assign human-readable IDs to records created before this upgrade.
+        rows = db.execute("""
+            SELECT id, created_at FROM orders
+            WHERE order_number IS NULL OR order_number = ''
+            ORDER BY created_at ASC, id ASC
+        """).fetchall()
+        year_counts = {}
+        for row in rows:
+            try:
+                year = datetime.fromisoformat(row["created_at"]).year
+            except (TypeError, ValueError):
+                year = datetime.now(timezone.utc).year
+            year_counts[year] = year_counts.get(year, 0) + 1
+            number = f"CD-{year}-{year_counts[year]:03d}"
+            while db.execute(
+                "SELECT 1 FROM orders WHERE order_number = ?", (number,)
+            ).fetchone():
+                year_counts[year] += 1
+                number = f"CD-{year}-{year_counts[year]:03d}"
+            db.execute(
+                "UPDATE orders SET order_number = ? WHERE id = ?",
+                (number, row["id"])
+            )
+        db.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_order_number
+            ON orders(order_number)
+        """)
+
+
+init_db()
+
+
+class ConversationRequest(BaseModel):
+    conversation: str
+
+
+class DuplicateCheckRequest(BaseModel):
+    conversation: str
+    exclude_order_id: str | None = None
+
+
+class OrderRequest(BaseModel):
+    conversation: str
+    order: dict
+    customer_name: str = "Walk-in customer"
+
+
+def normalize_conversation(value):
+    return re.sub(r"\s+", " ", (value or "").strip().lower())
+
+
+def extract_pickup_time(text):
+    """Extract a time only when it is associated with pickup/collection."""
+    text_lower = text.lower()
+    time_word = r"(morning|afternoon|evening|night)"
+
+    # Prefer the latest time phrase attached to a pickup/collection request.
+    pickup_phrases = list(re.finditer(
+        r"(?:collect(?:ion)?|pick\s*up|pickup|pick it up)[^.!?\n]{0,100}",
+        text_lower
+    ))
+    contextual_matches = []
+    for phrase in pickup_phrases:
+        for match in re.finditer(time_word, phrase.group(0)):
+            contextual_matches.append((phrase.start() + match.start(), match.group(1)))
+    if contextual_matches:
+        return contextual_matches[-1][1].capitalize()
+
+    # Fallback: recognize explicit clock times only near pickup language.
+    clock_pattern = r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b"
+    pickup_context = re.findall(
+        r"(?:collect(?:ion)?|pick\s*up|pickup)[^.!?\n]{0,100}", text_lower
+    )
+    if pickup_context:
+        clocks = list(re.finditer(clock_pattern, " ".join(pickup_context)))
+        if clocks:
+            match = clocks[-1]
+            hour = int(match.group(1))
+            meridiem = match.group(3)
+            if meridiem == "am":
+                return "Morning"
+            return "Afternoon" if hour < 6 else "Evening"
+
+    # Do not infer pickup time from unrelated mentions elsewhere in the chat.
+    return None
+
+
+def extract_order(text):
+    text_lower = text.lower()
+    items = []
+    history = []
+
+    plum_matches = list(re.finditer(
+        r"(\d+(?:\.\d+)?)\s*kg\s+plum\s+cake", text_lower
+    ))
+    if plum_matches:
+        original = float(plum_matches[0].group(1))
+        quantity = original
+        # Customer corrections such as "Actually make it 1 kg" override the first quantity.
+        revisions = list(re.finditer(
+            r"(?:actually\s+)?make\s+it\s+(\d+(?:\.\d+)?)\s*kg", text_lower
+        ))
+        if revisions:
+            quantity = float(revisions[-1].group(1))
+        if quantity != original:
+            history.append({
+                "field": "Plum cake quantity",
+                "old_value": f"{original:g} kg",
+                "new_value": f"{quantity:g} kg",
+                "message": "Quantity changed by customer"
+            })
+        items.append({
+            "cake_type": "Plum cake",
+            "quantity": quantity,
+            "unit": "kg",
+            "less_sugar": "less sugar" in text_lower
+        })
+
+    chocolate_match = re.search(
+        r"(\d+(?:\.\d+)?)\s*g\s+chocolate\s+cake", text_lower
+    )
+    if chocolate_match:
+        # Avoid applying a preference to every cake when the customer has not said so.
+        chocolate_context = text_lower[max(0, chocolate_match.start() - 45):chocolate_match.end() + 45]
+        items.append({
+            "cake_type": "Chocolate cake",
+            "quantity": float(chocolate_match.group(1)),
+            "unit": "g",
+            "less_sugar": "less sugar" in chocolate_context
+        })
+
+    pickup_date = None
+    date_match = re.search(
+        r"(?:collect|pickup|pick\s*up)[^.!?\n]{0,50}?\b(?:on\s+)?(\d{1,2})(?:st|nd|rd|th)?\b",
+        text_lower
+    )
+    if date_match:
+        day = int(date_match.group(1))
+        if 1 <= day <= 31:
+            # The current CakeDesk demo is configured for the December 2026 season.
+            pickup_date = f"2026-12-{day:02d}"
+
+    pickup_time = extract_pickup_time(text)
+
+    collector = "Customer"
+    if re.search(r"\b(brother|my brother)\b", text_lower):
+        collector = "Customer's brother"
+    elif re.search(r"\b(sister|my sister)\b", text_lower):
+        collector = "Customer's sister"
+
+    no_nuts = bool(re.search(
+        r"no nuts|without nuts|doesn't contain nuts|does not contain nuts|don't contain nuts",
+        text_lower
+    ))
+    warnings = []
+    if no_nuts:
+        warnings.append({
+            "type": "safety",
+            "severity": "high",
+            "message": "NO NUTS REQUESTED",
+            "details": (
+                "Confirm which cakes this applies to. Verify ingredients "
+                "and cross-contamination controls."
+            )
+        })
+
+    return {
+        "items": items,
+        "pickup": {
+            "date": pickup_date,
+            "time": pickup_time,
+            "collected_by": collector
+        },
+        "dietary_requirements": {
+            "no_nuts_requested": no_nuts,
+            "applies_to": "Unclear" if no_nuts else None,
+            "acknowledged_by_baker": False,
+            "ingredients_and_cross_contamination_checked": False
+        },
+        "history": history,
+        "timeline": [],
+        "warnings": warnings,
+        "status": "Needs confirmation"
+    }
+
+
+def serialize_order(row):
+    return {
+        "id": row["id"],  # Stable internal ID used by API.
+        "order_number": row["order_number"],
+        "customer_name": row["customer_name"],
+        "conversation": row["conversation"],
+        "order": json.loads(row["order_data"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"]
+    }
+
+
+def next_order_number(db):
+    year = datetime.now(timezone.utc).year
+    prefix = f"CD-{year}-"
+    rows = db.execute(
+        "SELECT order_number FROM orders WHERE order_number LIKE ?",
+        (prefix + "%",)
+    ).fetchall()
+    highest = 0
+    for row in rows:
+        try:
+            highest = max(highest, int(row["order_number"].rsplit("-", 1)[1]))
+        except (ValueError, IndexError, TypeError):
+            pass
+    return f"{prefix}{highest + 1:03d}"
+
+
+@app.get("/")
+def home():
+    return {"message": "Welcome to CakeDesk API", "status": "running"}
+
+
+@app.get("/health")
+def health():
+    return {"status": "healthy"}
+
+
+@app.post("/extract-order")
+def extract_order_api(request: ConversationRequest):
+    return extract_order(request.conversation)
+
+
+@app.post("/orders/check-duplicate")
+def check_duplicate(request: DuplicateCheckRequest):
+    normalized = normalize_conversation(request.conversation)
+    if not normalized:
+        return {"matches": []}
+    with get_db() as db:
+        rows = db.execute("""
+            SELECT * FROM orders
+            ORDER BY updated_at DESC
+        """).fetchall()
+    matches = []
+    for row in rows:
+        if row["id"] == request.exclude_order_id:
+            continue
+        if normalize_conversation(row["conversation"]) == normalized:
+            matches.append(serialize_order(row))
+    return {"matches": matches}
+
+
+@app.get("/orders")
+def get_orders():
+    with get_db() as db:
+        rows = db.execute(
+            "SELECT * FROM orders ORDER BY updated_at DESC"
+        ).fetchall()
+    return [serialize_order(row) for row in rows]
+
+
+@app.post("/orders")
+def create_order(request: OrderRequest):
+    internal_id = str(uuid.uuid4())
+    now = now_iso()
+    order_data = dict(request.order)
+    timeline = list(order_data.get("timeline") or [])
+    timeline.append({
+        "event": "Order created",
+        "details": "Order was created in CakeDesk.",
+        "timestamp": now
+    })
+    order_data["timeline"] = timeline
+
+    with get_db() as db:
+        order_number = next_order_number(db)
+        db.execute("""
+            INSERT INTO orders
+            (id, order_number, customer_name, conversation, order_data, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            internal_id, order_number, request.customer_name.strip() or "Walk-in customer",
+            request.conversation, json.dumps(order_data), now, now
+        ))
+        row = db.execute(
+            "SELECT * FROM orders WHERE id = ?", (internal_id,)
+        ).fetchone()
+    return serialize_order(row)
+
+
+@app.put("/orders/{order_id}")
+def update_order(order_id: str, request: OrderRequest):
+    now = now_iso()
+    with get_db() as db:
+        existing = db.execute(
+            "SELECT * FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Order not found")
+
+        old_order = json.loads(existing["order_data"])
+        new_order = dict(request.order)
+        timeline = list(old_order.get("timeline") or [])
+        timeline.extend(new_order.get("timeline", [])[len(timeline):]
+                        if len(new_order.get("timeline", [])) > len(timeline) else [])
+
+        old_status = old_order.get("status", "Needs confirmation")
+        new_status = new_order.get("status", "Needs confirmation")
+        if old_status != new_status:
+            timeline.append({
+                "event": f"Status changed: {old_status} → {new_status}",
+                "details": "Order status updated.",
+                "timestamp": now
+            })
+        elif new_order != old_order:
+            timeline.append({
+                "event": "Order updated",
+                "details": "Order details were edited.",
+                "timestamp": now
+            })
+
+        new_order["timeline"] = timeline
+        db.execute("""
+            UPDATE orders
+            SET customer_name = ?, conversation = ?, order_data = ?, updated_at = ?
+            WHERE id = ?
+        """, (
+            request.customer_name.strip() or "Walk-in customer",
+            request.conversation, json.dumps(new_order), now, order_id
+        ))
+        row = db.execute(
+            "SELECT * FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+    return serialize_order(row)
+
+
+@app.delete("/orders/{order_id}")
+def delete_order(order_id: str):
+    with get_db() as db:
+        result = db.execute("DELETE FROM orders WHERE id = ?", (order_id,))
+    if result.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return {"message": "Order deleted", "id": order_id}
