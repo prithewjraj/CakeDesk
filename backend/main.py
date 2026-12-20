@@ -1,5 +1,4 @@
 import os
-import re
 import json
 import uuid
 import sqlite3
@@ -160,6 +159,9 @@ class CakeItem(BaseModel):
     quantity: float | None = None
     unit: str = "pieces"
     less_sugar: bool = False
+    sweetness_preference: str | None = None
+    dietary_requirements: list[str] = Field(default_factory=list)
+    inscription: str | None = None
 
 
 class PickupDetails(BaseModel):
@@ -197,15 +199,30 @@ class WarningEntry(BaseModel):
 
 class OrderExtraction(BaseModel):
     items: list[CakeItem] = Field(default_factory=list)
-    pickup: PickupDetails = Field(default_factory=PickupDetails)
+
+    pickup: PickupDetails = Field(
+        default_factory=PickupDetails
+    )
+
     dietary_requirements: DietaryDetails = Field(
         default_factory=DietaryDetails
     )
-    history: list[HistoryEntry] = Field(default_factory=list)
-    timeline: list[TimelineEntry] = Field(default_factory=list)
-    warnings: list[WarningEntry] = Field(default_factory=list)
+
+    history: list[HistoryEntry] = Field(
+        default_factory=list
+    )
+
+    timeline: list[TimelineEntry] = Field(
+        default_factory=list
+    )
+
+    warnings: list[WarningEntry] = Field(
+        default_factory=list
+    )
+
     status: str = "Needs confirmation"
-    
+
+
 # --------------------------------------------------
 # STRANDS + GEMINI AGENT
 # --------------------------------------------------
@@ -219,7 +236,6 @@ def get_agent():
         )
 
     model = GeminiModel(
-
         client_args={
             "api_key": GEMINI_API_KEY
         },
@@ -234,42 +250,63 @@ def get_agent():
 
     return Agent(
         model=model,
+
         system_prompt="""
-        You are CakeDesk, an intelligent bakery order extraction agent.
+You are CakeDesk, an intelligent bakery order extraction agent.
 
-        Your job is to understand customer conversations and extract
-        accurate cake orders.
+Your task is to understand customer conversations and extract
+accurate, structured bakery orders.
 
-        Understand:
-        - English
-        - Informal English
-        - Manglish
-        - Malayalam-English mixed conversations
-        - Corrections and revisions
-        - Informal pickup instructions
+Understand:
+- English
+- Informal English
+- Manglish
+- Malayalam-English mixed conversations
+- Corrections and revisions
+- Informal pickup instructions
 
-        Rules:
+EXTRACTION RULES:
 
-        1. Never invent quantities, dates or pickup times.
-        2. Understand corrections. The latest explicit correction
-           overrides the earlier value.
-        3. Extract every cake separately.
-        4. Convert quantities into numeric values.
-        5. Preserve the correct unit.
-        6. Recognize less-sugar requests.
-        7. Identify who will collect the cake.
-        8. Recognize no-nuts requests.
-        9. Never claim a cake is nut-free or allergen-safe.
-        10. Never mark baker acknowledgement as complete.
-        11. Never mark ingredient or cross-contamination
-            checks as complete.
-        12. Keep the order status as Needs confirmation.
-        13. If information is unclear, use null or an appropriate
-            uncertainty value.
-        14. Record quantity changes in history when possible.
-        15. Do not treat unrelated mentions of a time or date
-            as pickup instructions.
-        """
+1. Extract every cake separately.
+2. Never invent quantities, dates or pickup times.
+3. Understand corrections. The latest explicit correction
+   overrides the earlier value.
+4. Convert quantities into numeric values.
+5. Preserve the correct unit.
+6. Recognize less-sugar requests.
+7. Recognize sweetness preferences.
+8. Extract dietary requirements.
+9. Extract cake inscriptions.
+10. Identify who will collect the cake.
+11. Recognize explicit no-nuts requests.
+12. Identify which cake or cakes a dietary request applies to.
+13. Never claim a cake is nut-free or allergen-safe.
+14. Never mark baker acknowledgement as complete.
+15. Never mark ingredient or cross-contamination checks
+    as complete.
+16. Keep the order status as Needs confirmation.
+17. If information is unclear, use null or an appropriate
+    uncertainty value.
+18. Record customer-requested changes in history when possible.
+19. Do not treat unrelated mentions of a time or date
+    as pickup instructions.
+20. Return relevant warnings whenever information requires
+    special attention or confirmation.
+21. Do not fabricate warnings or order details.
+
+SAFETY:
+
+If the customer requests no nuts:
+- Set no_nuts_requested to true.
+- Identify the applicable cakes if possible.
+- Add a high-severity safety warning.
+- Explain that ingredients and cross-contamination
+  must be checked.
+- Never certify the cake as nut-free.
+
+Always return the most accurate structured information
+possible from the conversation.
+"""
     )
 
 
@@ -278,24 +315,32 @@ def extract_with_ai(conversation):
     agent = get_agent()
 
     prompt = f"""
-    Extract the cake order from this customer conversation.
+Extract the complete bakery order from this conversation.
 
-    Current date: {datetime.now().date().isoformat()}
+Current date:
+{datetime.now().date().isoformat()}
 
-    CUSTOMER CONVERSATION:
-    {conversation}
+CUSTOMER CONVERSATION:
 
-    Return the structured order.
+{conversation}
 
-    Important:
-    - Use ISO format YYYY-MM-DD for dates.
-    - Do not guess missing information.
-    - Use "Morning", "Afternoon", "Evening" or "Night"
-      when the pickup time is expressed as a general period.
-    - Use "Customer" if the collector is not specified.
-    - Record all cake items separately.
-    - Keep the status as Needs confirmation.
-    """
+Return the structured order.
+
+IMPORTANT:
+
+- Use ISO format YYYY-MM-DD for dates.
+- Do not guess missing information.
+- Use Morning, Afternoon, Evening or Night when the
+  pickup time is expressed as a general period.
+- Use Customer if the collector is not specified.
+- Record all cake items separately.
+- Preserve customer preferences.
+- Include dietary requirements and inscriptions.
+- Record important changes in history.
+- Include relevant warnings.
+- Keep the status as Needs confirmation.
+- Do not mark any safety checks as completed.
+"""
 
     result = agent.structured_output(
         OrderExtraction,
@@ -304,21 +349,25 @@ def extract_with_ai(conversation):
 
     order = result.model_dump()
 
-    # Convert structured history, timeline and warnings
-    # into dictionaries for compatibility with the existing app.
+    # Keep all AI-generated additional information.
+
     order["history"] = [
-        entry.model_dump() for entry in result.history
+        entry.model_dump()
+        for entry in result.history
     ]
 
     order["timeline"] = [
-        entry.model_dump() for entry in result.timeline
+        entry.model_dump()
+        for entry in result.timeline
     ]
 
     order["warnings"] = [
-        entry.model_dump() for entry in result.warnings
+        entry.model_dump()
+        for entry in result.warnings
     ]
 
-    # Force safety-related fields to remain unconfirmed.
+    # Safety fields must always be verified by the baker.
+
     dietary = order["dietary_requirements"]
 
     dietary["acknowledged_by_baker"] = False
@@ -329,270 +378,32 @@ def extract_with_ai(conversation):
 
     order["status"] = "Needs confirmation"
 
-    # Independently detect explicit no-nuts requests.
-    no_nuts = bool(re.search(
-        r"no nuts|without nuts|doesn't contain nuts|"
-        r"does not contain nuts|don't contain nuts",
-        conversation.lower()
-    ))
+    # Ensure a no-nuts request has a visible warning.
 
-    if no_nuts:
+    if dietary["no_nuts_requested"]:
 
-        dietary["no_nuts_requested"] = True
+        existing_safety_warning = any(
+            warning.get("type") == "safety"
+            for warning in order["warnings"]
+        )
 
-        order["warnings"] = [
-            warning for warning in order["warnings"]
-            if warning.get("message") != "NO NUTS REQUESTED"
-        ]
+        if not existing_safety_warning:
 
-        order["warnings"].append({
+            order["warnings"].append({
+                "type": "safety",
+                "severity": "high",
+                "message": "NO NUTS REQUESTED",
+                "details": (
+                    "Verify the applicable cakes, ingredients "
+                    "and cross-contamination controls."
+                )
+            })
 
-            "type": "safety",
-
-            "severity": "high",
-
-            "message": "NO NUTS REQUESTED",
-
-            "details": (
-                "Confirm which cakes this applies to. "
-                "Verify ingredients and cross-contamination controls."
-            )
-        })
+    order["extraction_source"] = "Strands + Gemini"
 
     return order
 
 
-# --------------------------------------------------
-# RULE-BASED FALLBACK
-# --------------------------------------------------
-
-def normalize_conversation(value):
-
-    return re.sub(
-        r"\s+",
-        " ",
-        (value or "").strip().lower()
-    )
-
-
-def extract_pickup_time(text):
-
-    text_lower = text.lower()
-
-    time_word = r"(morning|afternoon|evening|night)"
-
-    pickup_phrases = list(re.finditer(
-        r"(?:collect(?:ion)?|pick\s*up|pickup|pick it up)"
-        r"[^.!?\n]{0,100}",
-        text_lower
-    ))
-
-    contextual_matches = []
-
-    for phrase in pickup_phrases:
-
-        for match in re.finditer(
-            time_word,
-            phrase.group(0)
-        ):
-
-            contextual_matches.append(
-                (phrase.start() + match.start(), match.group(1))
-            )
-
-    if contextual_matches:
-
-        return contextual_matches[-1][1].capitalize()
-
-    clock_pattern = r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b"
-
-    pickup_context = re.findall(
-        r"(?:collect(?:ion)?|pick\s*up|pickup)"
-        r"[^.!?\n]{0,100}",
-        text_lower
-    )
-
-    if pickup_context:
-
-        clocks = list(re.finditer(
-            clock_pattern,
-            " ".join(pickup_context)
-        ))
-
-        if clocks:
-
-            match = clocks[-1]
-
-            hour = int(match.group(1))
-
-            if match.group(3) == "am":
-                return "Morning"
-
-            return "Afternoon" if hour < 6 else "Evening"
-
-    return None
-
-
-def extract_order_fallback(text):
-
-    text_lower = text.lower()
-
-    items = []
-    history = []
-
-    plum_matches = list(re.finditer(
-        r"(\d+(?:\.\d+)?)\s*kg\s+plum\s+cake",
-        text_lower
-    ))
-
-    if plum_matches:
-
-        original = float(plum_matches[0].group(1))
-
-        quantity = original
-
-        revisions = list(re.finditer(
-            r"(?:actually\s+)?make\s+it\s+"
-            r"(\d+(?:\.\d+)?)\s*kg",
-            text_lower
-        ))
-
-        if revisions:
-
-            quantity = float(revisions[-1].group(1))
-
-        if quantity != original:
-
-            history.append({
-
-                "field": "Plum cake quantity",
-
-                "old_value": f"{original:g} kg",
-
-                "new_value": f"{quantity:g} kg",
-
-                "message": "Quantity changed by customer"
-            })
-
-        items.append({
-
-            "cake_type": "Plum cake",
-
-            "quantity": quantity,
-
-            "unit": "kg",
-
-            "less_sugar": "less sugar" in text_lower
-        })
-
-    chocolate_match = re.search(
-        r"(\d+(?:\.\d+)?)\s*g\s+chocolate\s+cake",
-        text_lower
-    )
-
-    if chocolate_match:
-
-        context = text_lower[
-            max(0, chocolate_match.start() - 45):
-            chocolate_match.end() + 45
-        ]
-
-        items.append({
-
-            "cake_type": "Chocolate cake",
-
-            "quantity": float(chocolate_match.group(1)),
-
-            "unit": "g",
-
-            "less_sugar": "less sugar" in context
-        })
-
-    pickup_date = None
-
-    date_match = re.search(
-        r"(?:collect|pickup|pick\s*up)"
-        r"[^.!?\n]{0,50}?\b(?:on\s+)?"
-        r"(\d{1,2})(?:st|nd|rd|th)?\b",
-        text_lower
-    )
-
-    if date_match:
-
-        day = int(date_match.group(1))
-
-        if 1 <= day <= 31:
-
-            pickup_date = f"2026-12-{day:02d}"
-
-    pickup_time = extract_pickup_time(text)
-
-    collector = "Customer"
-
-    if re.search(r"\b(brother|my brother)\b", text_lower):
-
-        collector = "Customer's brother"
-
-    elif re.search(r"\b(sister|my sister)\b", text_lower):
-
-        collector = "Customer's sister"
-
-    no_nuts = bool(re.search(
-        r"no nuts|without nuts|doesn't contain nuts|"
-        r"does not contain nuts|don't contain nuts",
-        text_lower
-    ))
-
-    warnings = []
-
-    if no_nuts:
-
-        warnings.append({
-
-            "type": "safety",
-
-            "severity": "high",
-
-            "message": "NO NUTS REQUESTED",
-
-            "details": (
-                "Confirm which cakes this applies to. Verify ingredients "
-                "and cross-contamination controls."
-            )
-        })
-
-    return {
-
-        "items": items,
-
-        "pickup": {
-
-            "date": pickup_date,
-
-            "time": pickup_time,
-
-            "collected_by": collector
-        },
-
-        "dietary_requirements": {
-
-            "no_nuts_requested": no_nuts,
-
-            "applies_to": "Unclear" if no_nuts else None,
-
-            "acknowledged_by_baker": False,
-
-            "ingredients_and_cross_contamination_checked": False
-        },
-
-        "history": history,
-
-        "timeline": [],
-
-        "warnings": warnings,
-
-        "status": "Needs confirmation"
-    }
 # --------------------------------------------------
 # SERIALIZATION
 # --------------------------------------------------
@@ -600,19 +411,12 @@ def extract_order_fallback(text):
 def serialize_order(row):
 
     return {
-
         "id": row["id"],
-
         "order_number": row["order_number"],
-
         "customer_name": row["customer_name"],
-
         "conversation": row["conversation"],
-
         "order": json.loads(row["order_data"]),
-
         "created_at": row["created_at"],
-
         "updated_at": row["updated_at"]
     }
 
@@ -633,7 +437,6 @@ def next_order_number(db):
     for row in rows:
 
         try:
-
             highest = max(
                 highest,
                 int(row["order_number"].rsplit("-", 1)[1])
@@ -653,14 +456,12 @@ def next_order_number(db):
 def home():
 
     return {
-
         "message": "Welcome to CakeDesk API",
-
         "status": "running",
-
         "ai_provider": "AWS Strands Agents + Google Gemini",
-
-        "ai_configured": bool(GEMINI_API_KEY)
+        "ai_model": GEMINI_MODEL,
+        "ai_configured": bool(GEMINI_API_KEY),
+        "demo_mode": False
     }
 
 
@@ -668,10 +469,11 @@ def home():
 def health():
 
     return {
-
         "status": "healthy",
-
-        "ai_configured": bool(GEMINI_API_KEY)
+        "ai_provider": "Google Gemini",
+        "ai_model": GEMINI_MODEL,
+        "ai_configured": bool(GEMINI_API_KEY),
+        "demo_mode": False
     }
 
 
@@ -691,32 +493,46 @@ def extract_order_api(request: ConversationRequest):
 
     try:
 
-        order = extract_with_ai(request.conversation)
+        order = extract_with_ai(
+            request.conversation
+        )
 
-        order["extraction_source"] = "Strands + Gemini"
+        if not order["items"]:
+
+            raise HTTPException(
+                status_code=422,
+                detail="Gemini could not identify any cake items."
+            )
 
         return order
+
+    except HTTPException:
+        raise
 
     except Exception as error:
 
-        print("AI extraction failed:", str(error))
+        print("Gemini extraction failed:", repr(error))
 
-        # Keep the application functional if Gemini is unavailable.
-        order = extract_order_fallback(request.conversation)
-
-        order["extraction_source"] = "Rule-based fallback"
-
-        order["ai_warning"] = (
-            "AI extraction was unavailable. "
-            "Please review the extracted details manually."
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Gemini extraction failed. Check your API key, "
+                "model configuration and internet connection. "
+                "No fallback extraction was performed."
+            )
         )
-
-        return order
 
 
 # --------------------------------------------------
 # DUPLICATE DETECTION
 # --------------------------------------------------
+
+def normalize_conversation(value):
+
+    return " ".join(
+        (value or "").strip().lower().split()
+    )
+
 
 @app.post("/orders/check-duplicate")
 def check_duplicate(request: DuplicateCheckRequest):
@@ -726,7 +542,6 @@ def check_duplicate(request: DuplicateCheckRequest):
     )
 
     if not normalized:
-
         return {"matches": []}
 
     with get_db() as db:
@@ -748,7 +563,9 @@ def check_duplicate(request: DuplicateCheckRequest):
             row["conversation"]
         ) == normalized:
 
-            matches.append(serialize_order(row))
+            matches.append(
+                serialize_order(row)
+            )
 
     return {"matches": matches}
 
@@ -792,11 +609,8 @@ def create_order(request: OrderRequest):
     )
 
     timeline.append({
-
         "event": "Order created",
-
         "details": "Order was created in CakeDesk.",
-
         "timestamp": now
     })
 
@@ -819,19 +633,12 @@ def create_order(request: OrderRequest):
             )
             VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (
-
             internal_id,
-
             order_number,
-
             request.customer_name.strip() or "Walk-in customer",
-
             request.conversation,
-
             json.dumps(order_data),
-
             now,
-
             now
         ))
 
@@ -876,7 +683,9 @@ def update_order(order_id: str, request: OrderRequest):
             old_order.get("timeline") or []
         )
 
-        incoming_timeline = new_order.get("timeline", [])
+        incoming_timeline = new_order.get(
+            "timeline", []
+        )
 
         if len(incoming_timeline) > len(timeline):
 
@@ -897,22 +706,16 @@ def update_order(order_id: str, request: OrderRequest):
         if old_status != new_status:
 
             timeline.append({
-
                 "event": f"Status changed: {old_status} → {new_status}",
-
                 "details": "Order status updated.",
-
                 "timestamp": now
             })
 
         elif new_order != old_order:
 
             timeline.append({
-
                 "event": "Order updated",
-
                 "details": "Order details were edited.",
-
                 "timestamp": now
             })
 
@@ -920,24 +723,17 @@ def update_order(order_id: str, request: OrderRequest):
 
         db.execute("""
             UPDATE orders
-
             SET
                 customer_name = ?,
                 conversation = ?,
                 order_data = ?,
                 updated_at = ?
-
             WHERE id = ?
         """, (
-
             request.customer_name.strip() or "Walk-in customer",
-
             request.conversation,
-
             json.dumps(new_order),
-
             now,
-
             order_id
         ))
 
@@ -971,8 +767,6 @@ def delete_order(order_id: str):
         )
 
     return {
-
         "message": "Order deleted",
-
         "id": order_id
     }
