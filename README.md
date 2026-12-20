@@ -1,19 +1,7 @@
-<div align="center">
-  <img src="assets/cakedesk-plum-cake.png"
-       alt="CakeDesk Minecraft-style plum cake logo"
-       width="180" />
+# 🎂 CakeDesk
+### AI-Powered Order Intelligence for Home Bakers & Small Bakeries
 
-  <h1>CakeDesk</h1>
-
-  <h3>AI-Powered Order Intelligence for Home Bakers & Small Bakeries</h3>
-
-  <p>
-    Turn messy customer conversations into organized,
-    trackable cake orders.
-  </p>
-</div>
-
----
+**Turn messy customer conversations into organized, trackable cake orders.**
 
 CakeDesk is an AI-powered order management application designed to help home bakers and small bakeries manage customer orders during busy seasons. It transforms informal customer messages into structured orders, identifies important requirements, tracks revisions, and highlights details that need the baker's attention before confirmation.
 
