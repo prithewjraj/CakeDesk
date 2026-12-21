@@ -3,6 +3,8 @@
 
 **Turn messy customer conversations into organized, trackable cake orders.**
 
+🌐 Live Demo: https://cakedesk-nine.vercel.app/
+
 CakeDesk is an AI-powered order management application designed to help home bakers and small bakeries manage customer orders during busy seasons. It transforms informal customer messages into structured orders, identifies important requirements, tracks revisions, and highlights details that need the baker's attention before confirmation.
 
 Built for the **WeMakeDevs × AWS Winter Hacks 2026**.
